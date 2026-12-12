@@ -1,0 +1,12 @@
+node_modules/
+dist/
+frontend/dist/
+backend/uploads/
+
+.env
+.env.*
+!.env.example
+
+*.log
+.vite/
+coverage/

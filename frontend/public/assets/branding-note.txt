@@ -1,0 +1,6 @@
+Replace placeholder branding with department-approved assets:
+- `kec-logo.png` (college emblem)
+- `mca-department.jpg` (MCA block/department image)
+- `faculty/<staff-name>.jpg` (faculty profile photos)
+
+The starter uses a stylized KEC badge and abstract department banner, not official photographs.

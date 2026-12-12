@@ -1,0 +1,39 @@
+EDUVAULT — CLEAN STARTER ZIP
+============================
+
+IMPORTANT
+---------
+This ZIP is a cleaned copy of the supplied project with a safe environment
+template and a PDF feature implementation checklist. It does NOT yet contain
+all 15 expanded modules or a working AI service. Those require further coding,
+configuration and testing.
+
+1. Extract this ZIP.
+2. Open the MCA_EduVault_Project folder in VS Code.
+3. Open backend/.env.example and copy it to a new file named backend/.env.
+4. Edit backend/.env:
+   - MONGO_URI = your own MongoDB connection string
+   - JWT_SECRET = a new long random secret
+   - HOD_EMAIL = the email you want to authorize as HOD
+5. Open a terminal in backend:
+      npm install
+      npm run dev
+6. Open a second terminal in frontend:
+      npm install
+      npm run dev
+7. Open the Vite URL shown in the frontend terminal (normally http://localhost:5173).
+
+Windows shortcut:
+- After both folders have dependencies installed and backend/.env is configured,
+  you can double-click start-eduvault.bat.
+
+Security:
+- The previous developer's .env file and uploaded sample documents were excluded.
+- Never share backend/.env or paste your MongoDB password/API keys into chat.
+- If the old .env was ever shared publicly, rotate its MongoDB database password.
+- node_modules, frontend build output, and Git history were excluded; npm install
+  recreates dependencies.
+
+Before production:
+- Configure secure JWT secrets, verify account permissions, validate uploads,
+  use private/cloud file storage, add rate limiting and audit logging.
