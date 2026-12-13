@@ -1,6 +1,6 @@
 import { useEffect, useState, type FormEvent } from 'react';
 
-const API = 'http://localhost:5000/api';
+import { API } from './api';
 
 type Props = {
   token: string;

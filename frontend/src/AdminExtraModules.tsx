@@ -1,18 +1,22 @@
 import React,{useCallback,useEffect,useMemo,useState}from'react';
 import{Activity,Download,Eye,Plus,Search,Trash2}from'lucide-react';
 
-const API='http://localhost:5000/api';
+import{API}from'./api';
 type Row=Record<string,any>;
 const audienceLabel=(value:string)=>({all:'Everyone',student:'Students',staff:'Faculty',scooter:'Scrutinizers',admin:'Admins',hod:'HOD'}[value]||value);
 const typeLabel=(value:string)=>({general:'General Announcement',academic:'Academic Updates',approval:'Document Approval Updates',important:'Important Announcements'}[value]||value);
 const statusLabel=(value:string)=>({pending:'Pending',approved:'Approved',rejected:'Rejected', 'correction-required':'Correction Required'}[value]||value);
 const documentAdminStatus=(row:Row)=>row.adminStatus||(['pending-scooter','scooter-rejected','pending-hod','hod-rejected','published'].includes(row.status)?'approved':row.status==='admin-rejected'?'rejected':row.status==='admin-correction'?'correction-required':'pending');
 
-export function NotificationInbox({token}:{token:string}){
+export function NotificationInbox({token,expanded=false,onUnreadChange}:{token:string;expanded?:boolean;onUnreadChange?:(count:number)=>void}){
  const[items,setItems]=useState<Row[]>([]);
- useEffect(()=>{let alive=true;fetch(`${API}/notifications`,{headers:{Authorization:`Bearer ${token}`}}).then(response=>response.ok?response.json():[]).then(data=>{if(alive)setItems(data.slice(0,3));}).catch(()=>{});return()=>{alive=false};},[token]);
- if(!items.length)return null;
- return <div className="resource admin-users"><h3>Notifications</h3>{items.map(item=><p className="audit-row" key={item._id}><Activity size={15}/><b>{item.title}</b><span>{item.message}</span><small>{new Date(item.createdAt).toLocaleString()}</small></p>)}</div>;
+ const load=useCallback(()=>{fetch(`${API}/notifications`,{headers:{Authorization:`Bearer ${token}`}}).then(response=>response.ok?response.json():[]).then(data=>{if(!Array.isArray(data))return;setItems(data);onUnreadChange?.(data.filter((n:Row)=>!n.isRead).length);}).catch(()=>{});},[token,onUnreadChange]);
+ useEffect(()=>{load();},[load]);
+ const markRead=async(id:string)=>{await fetch(`${API}/notifications/${id}/read`,{method:'PATCH',headers:{Authorization:`Bearer ${token}`}}).catch(()=>{});load();};
+ const markAll=async()=>{await fetch(`${API}/notifications/read-all`,{method:'POST',headers:{Authorization:`Bearer ${token}`}}).catch(()=>{});load();};
+ const visible=expanded?items:items.filter(i=>!i.isRead).slice(0,3);
+ if(!visible.length)return expanded?<div className="resource admin-users"><h3>Notifications</h3><p>No notifications yet.</p></div>:null;
+ return <div className="resource admin-users" style={{margin:'16px clamp(14px, 2.4vw, 34px) 0'}}><div style={{display:'flex',justifyContent:'space-between',alignItems:'center',marginBottom:8}}><h3 style={{margin:0}}>Notifications</h3><button type="button" className="outline" onClick={()=>void markAll()}>Mark all read</button></div>{visible.map(item=><p className="audit-row" key={item._id} style={{opacity:item.isRead?0.7:1}}><Activity size={15}/><b>{item.title}</b><span>{item.message}</span><small>{new Date(item.createdAt).toLocaleString()}</small>{!item.isRead&&<button type="button" className="outline" onClick={()=>void markRead(item._id)}>Mark read</button>}</p>)}</div>;
 }
 
 export default function AdminExtraModules({module,token,onToast}:{module:string;token:string;onToast:(m:string)=>void}){

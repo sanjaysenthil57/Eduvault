@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { ArrowLeft, Download, Eye } from 'lucide-react';
 
-const API = 'http://localhost:5000/api';
+import { API } from './api';
 
 type StaffMember = {
   _id: string;

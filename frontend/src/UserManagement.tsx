@@ -1,6 +1,6 @@
 import React,{useState}from'react';
 
-const API='http://localhost:5000/api';
+import{API}from'./api';
 type ManagedUser={id:string;name:string;email:string;role:'staff'|'scooter';subject?:string};
 
 export default function UserManagement({token,onToast}:{token:string;onToast:(message:string)=>void}){

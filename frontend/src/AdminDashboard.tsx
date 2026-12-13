@@ -2,7 +2,7 @@ import React,{useCallback,useEffect,useMemo,useState}from'react';
 import{Activity,Plus,Search,ShieldCheck,Trash2,Users,BriefcaseBusiness,UserCheck,UserX}from'lucide-react';
 import AdminExtraModules from './AdminExtraModules';
 
-const API='http://localhost:5000/api';
+import{API}from'./api';
 type Row=Record<string,any>;
 const sections=['Overview','User Management','Faculty Allocation','Scrutinizer Allocation','Notification Management','Settings'] as const;
 const roles=['admin','staff','scooter','student'];
@@ -99,7 +99,11 @@ export default function AdminDashboard({token,onToast,page,onNavigate}:{token:st
   try{await request(`/admin/users/${row.id}`,{method:'PUT',body:JSON.stringify({isActive:row.isActive===false})});onToast(row.isActive===false?'Account activated':'Account deactivated');await load();}
   catch(error){onToast(error instanceof Error?error.message:'Unable to update account status');}
  };
- const filtered=useMemo(()=>rows.filter(row=>JSON.stringify(row).toLowerCase().includes(query.toLowerCase())&&(filterRole==='all'||row.role===filterRole)),[rows,query,filterRole]);
+ const filtered=useMemo(()=>rows.filter(row=>{
+  if(section==='Faculty Allocation'&&!((Array.isArray(row.facultyIds)&&row.facultyIds.length)||row.facultyId||(row.className&&row.className!=='*')))return false;
+  if(section==='Scrutinizer Allocation'&&!(row.scrutinizerId||row.className==='*'))return false;
+  return JSON.stringify(row).toLowerCase().includes(query.toLowerCase())&&(filterRole==='all'||row.role===filterRole);
+ }),[rows,query,filterRole,section]);
  const faculty=people.filter(person=>person.role==='staff');
  const scrutinizers=people.filter(person=>person.role==='scooter');
  const optionNames=(kind:string)=>{
