@@ -46,9 +46,9 @@ export default function StudentMarks({ token }: { token: string }) {
         <p>Your CAT exam results.</p>
       </div>
     </div>
-    {loading && <p>Loading marks...</p>}
+    {loading && <p className="empty-state">Loading marks...</p>}
     {error && <p className="marks-form-error" role="alert">{error}</p>}
-    {!loading && !error && marks.length === 0 && <p>No marks have been published for you yet.</p>}
+    {!loading && !error && marks.length === 0 && <p className="empty-state">No marks have been published for you yet.</p>}
     {!loading && !error && marks.length > 0 && <div className="resource-grid">
       {marks.map((mark, index) => <article className="resource" key={`${mark.subject}-${mark.exam}-${index}`}>
         <div className="file-type"><span>{mark.exam}</span></div>

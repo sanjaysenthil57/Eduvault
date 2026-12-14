@@ -215,10 +215,32 @@ app.post('/api/auth/login', async (req, res) => {
   res.json({ token, user: { id: user._id, name: user.name, email: user.email, role: user.role } });
 });
 app.post('/api/auth/logout', auth, async (req, res, next) => { try { await audit(req.user, 'logout', 'session', req.user.id, 'Signed out'); res.json({ message: 'Signed out' }); } catch (error) { next(error); } });
-app.get('/api/users/staff', auth, roles('student', 'staff', 'scooter', 'hod'), async (req, res) => {
-  const fields = req.user.role === 'student' ? 'name photo' : 'name email photo';
-  const staff = await User.find({ role: 'staff' }).select(fields).sort({ name: 1 });
-  res.json(staff);
+app.get('/api/users/staff', auth, roles('student', 'staff', 'scooter', 'hod'), async (req, res, next) => {
+  try {
+    const fields = req.user.role === 'student' ? 'name photo' : 'name email photo';
+    const [staff, allocations] = await Promise.all([
+      User.find({ role: 'staff' }).select(fields).sort({ name: 1 }),
+      AcademicRecord.find({ kind: 'allocation' }).select('subject facultyId facultyIds')
+    ]);
+    const subjectsByStaff = new Map();
+    for (const alloc of allocations) {
+      if (!alloc.subject) continue;
+      const ids = new Set([
+        ...(Array.isArray(alloc.facultyIds) ? alloc.facultyIds.map(id => id.toString()) : []),
+        ...(alloc.facultyId ? [alloc.facultyId.toString()] : [])
+      ]);
+      for (const id of ids) {
+        if (!subjectsByStaff.has(id)) subjectsByStaff.set(id, new Set());
+        subjectsByStaff.get(id).add(alloc.subject);
+      }
+    }
+    res.json(staff.map(member => ({
+      ...member.toObject(),
+      subjects: [...(subjectsByStaff.get(member._id.toString()) || [])]
+    })));
+  } catch (error) {
+    next(error);
+  }
 });
 app.get('/api/users/students', auth, roles('staff'), async (req, res, next) => {
   try {

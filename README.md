@@ -13,6 +13,11 @@ Staff uploads study material, question paper, answer paper, or marks → Scrutin
 Frontend: React + Vite + TypeScript + Tailwind CSS
 Backend: Node.js + Express + MongoDB + JWT + Multer
 
+## Access Links (Localhost & Network)
+- **Frontend Portal**: [http://localhost:5173](http://localhost:5173)
+- **Backend API Health**: [http://localhost:5000/api/health](http://localhost:5000/api/health)
+- **Share on Same Wi-Fi / LAN**: `http://<your-local-ip>:5173` (Vite runs with `--host` and automatically connects to `<your-local-ip>:5000/api`)
+
 ## Run locally
 Requirements: Node.js 20+, MongoDB Atlas or local MongoDB.
 
