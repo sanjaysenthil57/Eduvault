@@ -38,6 +38,7 @@ const storage = multer.diskStorage({
 const upload = multer({ storage, limits: { fileSize: 20 * 1024 * 1024 } });
 
 const normalizeEmail = value => String(value || '').trim().toLowerCase();
+const isValidLowercaseEmail = value => /^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}$/.test(String(value || '').trim());
 const normalizeRegisterNumber = value => String(value || '').trim().toUpperCase();
 const normalizeSubject = value => String(value || '').trim().replace(/\s+/g, ' ').toLowerCase();
 const escapeRegex = value => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -96,7 +97,8 @@ const Notification = mongoose.model('Notification', new mongoose.Schema({
   targetAudience: { type: String, enum: ['all', 'student', 'staff', 'scooter', 'admin', 'hod'], required: true },
   notificationType: { type: String, enum: ['general', 'academic', 'approval', 'important'], default: 'general' },
   createdBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' }, targetUser: { type: mongoose.Schema.Types.ObjectId, ref: 'User' }, isActive: { type: Boolean, default: true },
-  readBy: [{ type: mongoose.Schema.Types.ObjectId, ref: 'User' }]
+  readBy: [{ type: mongoose.Schema.Types.ObjectId, ref: 'User' }],
+  dismissedBy: [{ type: mongoose.Schema.Types.ObjectId, ref: 'User' }]
 }, { timestamps: true }));
 const audit = (user, action, targetType, targetId, details = '') => AuditLog.create({ actor: user.name, actorEmail: user.email, actorRole: user.role, action, targetType, targetId: String(targetId || ''), details });
 
@@ -149,6 +151,9 @@ app.post('/api/auth/register', async (req, res) => {
     if (typeof name !== 'string' || !name.trim() || !normalizedEmail || typeof password !== 'string' || !password) {
       return res.status(400).json({ message: 'Name, email and password are required' });
     }
+    if (!isValidLowercaseEmail(email)) {
+      return res.status(400).json({ message: 'Email ID must contain only lowercase letters and numbers (no capital letters)' });
+    }
     const role = normalizedEmail === adminEmail() ? 'admin' : normalizedEmail === hodEmail() ? 'hod' : requestedRole;
     if (!['student', 'staff', 'scooter', 'hod', 'admin'].includes(role) || (role === 'hod' && normalizedEmail !== hodEmail()) || (role === 'admin' && normalizedEmail !== adminEmail())) {
       return res.status(400).json({ message: 'Choose Student, Staff or Scrutinize Reviewer' });
@@ -180,6 +185,7 @@ app.post('/api/auth/register', async (req, res) => {
   }
 });
 app.post('/api/auth/login', async (req, res) => {
+  if (!isValidLowercaseEmail(req.body.email)) return res.status(400).json({ message: 'Email ID must contain only lowercase letters and numbers (no capital letters)' });
   const email = normalizeEmail(req.body.email);
   const registrationNumber = normalizeRegisterNumber(req.body.registerNumber);
   const user = await User.findOne({ email }) || await User.findOne({ email: { $regex: `^${escapeRegex(email)}$`, $options: 'i' } });
@@ -220,9 +226,10 @@ app.get('/api/users/staff', auth, roles('student', 'staff', 'scooter', 'hod'), a
     const fields = req.user.role === 'student' ? 'name photo' : 'name email photo';
     const [staff, allocations] = await Promise.all([
       User.find({ role: 'staff' }).select(fields).sort({ name: 1 }),
-      AcademicRecord.find({ kind: 'allocation' }).select('subject facultyId facultyIds')
+      AcademicRecord.find({ kind: 'allocation' }).select('subject className facultyId facultyIds')
     ]);
     const subjectsByStaff = new Map();
+    const assignmentsByStaff = new Map();
     for (const alloc of allocations) {
       if (!alloc.subject) continue;
       const ids = new Set([
@@ -232,11 +239,18 @@ app.get('/api/users/staff', auth, roles('student', 'staff', 'scooter', 'hod'), a
       for (const id of ids) {
         if (!subjectsByStaff.has(id)) subjectsByStaff.set(id, new Set());
         subjectsByStaff.get(id).add(alloc.subject);
+        if (!assignmentsByStaff.has(id)) assignmentsByStaff.set(id, []);
+        const list = assignmentsByStaff.get(id);
+        const className = String(alloc.className || '').trim();
+        if (!list.some(a => a.subject.toLowerCase() === alloc.subject.trim().toLowerCase() && a.className.toLowerCase() === className.toLowerCase())) {
+          list.push({ subject: alloc.subject.trim(), className });
+        }
       }
     }
     res.json(staff.map(member => ({
       ...member.toObject(),
-      subjects: [...(subjectsByStaff.get(member._id.toString()) || [])]
+      subjects: [...(subjectsByStaff.get(member._id.toString()) || [])],
+      assignments: assignmentsByStaff.get(member._id.toString()) || []
     })));
   } catch (error) {
     next(error);
@@ -332,12 +346,20 @@ const validateAllocation = async (body, excludingId) => {
     : allocationQuery(scope);
   const [faculty, scrutinizer, duplicate] = await Promise.all([
     User.find({ _id: { $in: facultyIds }, role: 'staff' }).select('_id'),
-    body.scrutinizerId ? User.findOne({ _id: body.scrutinizerId, role: 'scooter', isActive: { $ne: false } }).select('_id') : null,
+    body.scrutinizerId ? User.findOne({ _id: body.scrutinizerId, role: { $in: ['scooter', 'staff'] }, isActive: { $ne: false } }) : null,
     AcademicRecord.findOne({ ...duplicateQuery, ...(!excludingId ? {} : { _id: { $ne: excludingId } }) })
   ]);
   if (faculty.length !== facultyIds.length) throw Object.assign(new Error('Every selected faculty member must be a Faculty account'), { status: 400 });
-  if (body.scrutinizerId && !scrutinizer) throw Object.assign(new Error('The selected Scrutinizer account is invalid'), { status: 400 });
+  if (body.scrutinizerId && !scrutinizer) throw Object.assign(new Error('The selected Faculty or Scrutinizer account is invalid'), { status: 400 });
   if (duplicate) throw Object.assign(new Error(body.allocationType === 'scrutinizer' ? 'A Scrutinizer is already assigned to this subject, academic year, and semester' : 'An allocation already exists for this academic year, semester, department, class, and subject'), { status: 409 });
+  if (scrutinizer && scrutinizer.role === 'staff') {
+    scrutinizer.role = 'scooter';
+    scrutinizer.subject = scope.subject;
+    const key = normalizeSubject(scope.subject);
+    const keyTaken = await User.exists({ subjectKey: key, _id: { $ne: scrutinizer._id } });
+    if (!keyTaken) scrutinizer.subjectKey = key;
+    await scrutinizer.save();
+  }
   return {
     ...scope,
     name: `${scope.subject} - ${scope.department} ${scope.className} - Semester ${scope.semester} (${scope.academicYear})`,
@@ -350,7 +372,8 @@ const validateAllocation = async (body, excludingId) => {
 const assignPendingMaterialsForScrutinizer = async (record, actorId) => {
   if (!record?.scrutinizerId) return;
   const pending = await Material.find({
-    status: 'pending-assignment',
+    status: { $in: ['pending-assignment', 'pending-scooter'] },
+    scrutinizerId: { $ne: record.scrutinizerId },
     subject: new RegExp(`^${escapeRegex(record.subject)}$`, 'i'),
     academicYear: new RegExp(`^${escapeRegex(record.academicYear)}$`, 'i'),
     semester: new RegExp(`^${escapeRegex(record.semester)}$`, 'i')
@@ -373,13 +396,20 @@ app.get('/api/admin/summary', auth, roles('admin'), async (_req, res, next) => {
   try { const [users, departments, classes, subjects, faculty, scrutinizers, students, allocations, materials, pending, approved, rejected] = await Promise.all([User.countDocuments(), AcademicRecord.countDocuments({ kind: 'department' }), AcademicRecord.countDocuments({ kind: 'class' }), AcademicRecord.countDocuments({ kind: 'subject' }), User.countDocuments({ role: 'staff' }), User.countDocuments({ role: 'scooter' }), User.countDocuments({ role: 'student' }), AcademicRecord.countDocuments({ kind: 'allocation' }), Material.countDocuments(), Material.countDocuments({ status: { $in: ['pending-admin', 'admin-correction', 'pending-scooter', 'pending-hod', 'pending-assignment'] } }), Material.countDocuments({ status: { $in: ['scooter-verified', 'pending-hod', 'published'] } }), Material.countDocuments({ status: { $in: ['admin-rejected', 'scooter-rejected', 'hod-rejected'] } })]); res.json({ users, departments, classes, subjects, faculty, scrutinizers, students, allocations, materials, pending, approved, rejected }); } catch (e) { next(e); }
 });
 app.get('/api/admin/users', auth, roles('admin'), async (_req, res, next) => { try { res.json((await User.find().select('-password').sort({ createdAt: -1 })).map(publicUser)); } catch (e) { next(e); } });
-app.post('/api/admin/users', auth, roles('admin'), async (req, res, next) => { try { const { name, email, password, role, registerNumber, department, subject } = req.body; const normalizedEmail = normalizeEmail(email); if (!name?.trim() || !normalizedEmail || !password || password.length < 8 || !['student', 'staff', 'scooter', 'hod', 'admin'].includes(role)) return res.status(400).json({ message: 'Name, valid email, password (8+ characters), and role are required' }); if (role === 'hod' && normalizedEmail !== hodEmail()) return res.status(400).json({ message: 'HOD email must match configured HOD_EMAIL' }); if (role === 'admin' && normalizedEmail !== adminEmail()) return res.status(400).json({ message: 'Admin email must match configured ADMIN_EMAIL' }); if (role === 'student' && !normalizeRegisterNumber(registerNumber)) return res.status(400).json({ message: 'Student register number is required' }); const user = await User.create({ name: name.trim(), email: normalizedEmail, password: await bcrypt.hash(password, 10), role, department: department || 'MCA', ...(role === 'student' ? { registerNumber: normalizeRegisterNumber(registerNumber) } : {}), ...(role === 'scooter' ? { subject, subjectKey: normalizeSubject(subject) } : {}) }); await audit(req.user, 'create', 'user', user._id, `${role}: ${normalizedEmail}`); res.status(201).json(publicUser(user)); } catch (e) { if (e.code === 11000) return res.status(409).json({ message: 'Email, register number, or scrutinizer subject already exists' }); next(e); } });
-app.put('/api/admin/users/:id', auth, roles('admin'), async (req, res, next) => { try { const user = await User.findById(req.params.id); if (!user) return res.status(404).json({ message: 'User not found' }); const { name, email, role, registerNumber, department, subject, password, isActive } = req.body; if (role && !['student', 'staff', 'scooter', 'hod', 'admin'].includes(role)) return res.status(400).json({ message: 'Invalid role' }); const nextEmail = normalizeEmail(email ?? user.email); const nextRole = role || user.role; if (nextRole === 'hod' && nextEmail !== hodEmail()) return res.status(400).json({ message: 'HOD email must match configured HOD_EMAIL' }); if (nextRole === 'admin' && nextEmail !== adminEmail()) return res.status(400).json({ message: 'Admin email must match configured ADMIN_EMAIL' }); if (name !== undefined) user.name = String(name).trim(); user.email = nextEmail; user.role = nextRole; if (department !== undefined) user.department = department; if (registerNumber !== undefined) user.registerNumber = normalizeRegisterNumber(registerNumber); if (subject !== undefined) { user.subject = subject; user.subjectKey = normalizeSubject(subject); } if (typeof isActive === 'boolean') { if (user._id.toString() === req.user.id && !isActive) return res.status(400).json({ message: 'You cannot deactivate your own account' }); if (!isActive && (user.email === hodEmail() || user.email === adminEmail())) return res.status(400).json({ message: 'Configured HOD and primary Admin accounts cannot be deactivated here' }); user.isActive = isActive; } if (password) { if (password.length < 8) return res.status(400).json({ message: 'Password must contain at least 8 characters' }); user.password = await bcrypt.hash(password, 10); } await user.save(); await audit(req.user, isActive === undefined ? 'update' : isActive ? 'activate' : 'deactivate', 'user', user._id, `role=${user.role}`); res.json(publicUser(user)); } catch (e) { if (e.code === 11000) return res.status(409).json({ message: 'Email, register number, or scrutinizer subject already exists' }); next(e); } });
+app.post('/api/admin/users', auth, roles('admin'), async (req, res, next) => { try { const { name, email, password, role, registerNumber, department, subject } = req.body; if (!isValidLowercaseEmail(email)) return res.status(400).json({ message: 'Email ID must contain only lowercase letters and numbers (no capital letters)' }); const normalizedEmail = normalizeEmail(email); if (!name?.trim() || !normalizedEmail || !password || password.length < 8 || !['student', 'staff', 'scooter', 'hod', 'admin'].includes(role)) return res.status(400).json({ message: 'Name, valid email, password (8+ characters), and role are required' }); if (role === 'hod' && normalizedEmail !== hodEmail()) return res.status(400).json({ message: 'HOD email must match configured HOD_EMAIL' }); if (role === 'admin' && normalizedEmail !== adminEmail()) return res.status(400).json({ message: 'Admin email must match configured ADMIN_EMAIL' }); if (role === 'student' && !normalizeRegisterNumber(registerNumber)) return res.status(400).json({ message: 'Student register number is required' }); const user = await User.create({ name: name.trim(), email: normalizedEmail, password: await bcrypt.hash(password, 10), role, department: department || 'MCA', ...(role === 'student' ? { registerNumber: normalizeRegisterNumber(registerNumber) } : {}), ...(role === 'scooter' ? { subject, subjectKey: normalizeSubject(subject) } : {}) }); await audit(req.user, 'create', 'user', user._id, `${role}: ${normalizedEmail}`); res.status(201).json(publicUser(user)); } catch (e) { if (e.code === 11000) return res.status(409).json({ message: 'Email, register number, or scrutinizer subject already exists' }); next(e); } });
+app.put('/api/admin/users/:id', auth, roles('admin'), async (req, res, next) => { try { const user = await User.findById(req.params.id); if (!user) return res.status(404).json({ message: 'User not found' }); const { name, email, role, registerNumber, department, subject, password, isActive } = req.body; if (email !== undefined && !isValidLowercaseEmail(email)) return res.status(400).json({ message: 'Email ID must contain only lowercase letters and numbers (no capital letters)' }); if (role && !['student', 'staff', 'scooter', 'hod', 'admin'].includes(role)) return res.status(400).json({ message: 'Invalid role' }); const nextEmail = normalizeEmail(email ?? user.email); const nextRole = role || user.role; if (nextRole === 'hod' && nextEmail !== hodEmail()) return res.status(400).json({ message: 'HOD email must match configured HOD_EMAIL' }); if (nextRole === 'admin' && nextEmail !== adminEmail()) return res.status(400).json({ message: 'Admin email must match configured ADMIN_EMAIL' }); if (name !== undefined) user.name = String(name).trim(); user.email = nextEmail; user.role = nextRole; if (department !== undefined) user.department = department; if (registerNumber !== undefined) user.registerNumber = normalizeRegisterNumber(registerNumber); if (subject !== undefined) { user.subject = subject; user.subjectKey = normalizeSubject(subject); } if (typeof isActive === 'boolean') { if (user._id.toString() === req.user.id && !isActive) return res.status(400).json({ message: 'You cannot deactivate your own account' }); if (!isActive && (user.email === hodEmail() || user.email === adminEmail())) return res.status(400).json({ message: 'Configured HOD and primary Admin accounts cannot be deactivated here' }); user.isActive = isActive; } if (password) { if (password.length < 8) return res.status(400).json({ message: 'Password must contain at least 8 characters' }); user.password = await bcrypt.hash(password, 10); } await user.save(); await audit(req.user, isActive === undefined ? 'update' : isActive ? 'activate' : 'deactivate', 'user', user._id, `role=${user.role}`); res.json(publicUser(user)); } catch (e) { if (e.code === 11000) return res.status(409).json({ message: 'Email, register number, or scrutinizer subject already exists' }); next(e); } });
 app.delete('/api/admin/users/:id', auth, roles('admin'), async (req, res, next) => { try { if (req.params.id === req.user.id) return res.status(400).json({ message: 'You cannot delete your own Admin account' }); const user = await User.findById(req.params.id); if (!user) return res.status(404).json({ message: 'User not found' }); if (user.email === hodEmail() || user.email === adminEmail()) return res.status(400).json({ message: 'Configured HOD and primary Admin accounts cannot be deleted here' }); await User.deleteOne({ _id: user._id }); await audit(req.user, 'delete', 'user', user._id, `${user.role}: ${user.email}`); res.json({ message: 'User deleted' }); } catch (e) { next(e); } });
 app.get('/api/admin/academic/:kind', auth, roles('admin'), async (req, res, next) => { try { if (!['department', 'class', 'semester', 'subject', 'allocation', 'syllabus'].includes(req.params.kind)) return res.status(404).json({ message: 'Unknown academic category' }); const query = AcademicRecord.find({ kind: req.params.kind }).sort({ createdAt: -1 }); res.json(req.params.kind === 'allocation' ? await populateAllocation(query) : await query); } catch (e) { next(e); } });
+const revertScrutinizerToStaffIfUnassigned = async (scrutinizerId) => {
+  if (!scrutinizerId) return;
+  const stillAssigned = await AcademicRecord.exists({ kind: 'allocation', scrutinizerId });
+  if (!stillAssigned) {
+    await User.updateOne({ _id: scrutinizerId, role: 'scooter' }, { $set: { role: 'staff' }, $unset: { subject: '', subjectKey: '' } });
+  }
+};
 app.post('/api/admin/academic/:kind', auth, roles('admin'), async (req, res, next) => { try { if (!['department', 'class', 'semester', 'subject', 'allocation', 'syllabus'].includes(req.params.kind)) return res.status(404).json({ message: 'Unknown academic category' }); if (req.params.kind === 'allocation') { const data = await validateAllocation(req.body); const record = await AcademicRecord.create({ kind: 'allocation', ...data }); await assignPendingMaterialsForScrutinizer(record, req.user.id); await audit(req.user, 'create', 'allocation', record._id, record.name); return res.status(201).json(await populateAllocation(AcademicRecord.findById(record._id))); } const { name, department, className, semester, academicYear, subject, topics, description } = req.body; if (!String(name || '').trim()) return res.status(400).json({ message: 'Name is required' }); const record = await AcademicRecord.create({ kind: req.params.kind, name: String(name).trim(), department, className, semester, academicYear, subject, topics: Array.isArray(topics) ? topics : [], description }); await audit(req.user, 'create', req.params.kind, record._id, record.name); res.status(201).json(record); } catch (e) { if (e.status) return res.status(e.status).json({ message: e.message }); next(e); } });
-app.put('/api/admin/academic/:kind/:id', auth, roles('admin'), async (req, res, next) => { try { if (req.params.kind === 'allocation') { const data = await validateAllocation(req.body, req.params.id); const record = await AcademicRecord.findOneAndUpdate({ _id: req.params.id, kind: 'allocation' }, { $set: { ...data, kind: 'allocation' } }, { returnDocument: 'after', runValidators: true }); if (!record) return res.status(404).json({ message: 'Academic record not found' }); await assignPendingMaterialsForScrutinizer(record, req.user.id); await audit(req.user, 'update', 'allocation', record._id, record.name); return res.json(await populateAllocation(AcademicRecord.findById(record._id))); } const record = await AcademicRecord.findOneAndUpdate({ _id: req.params.id, kind: req.params.kind }, req.body, { new: true, runValidators: true }); if (!record) return res.status(404).json({ message: 'Academic record not found' }); await audit(req.user, 'update', req.params.kind, record._id, record.name); res.json(record); } catch (e) { if (e.status) return res.status(e.status).json({ message: e.message }); next(e); } });
-app.delete('/api/admin/academic/:kind/:id', auth, roles('admin'), async (req, res, next) => { try { const record = await AcademicRecord.findOneAndDelete({ _id: req.params.id, kind: req.params.kind }); if (!record) return res.status(404).json({ message: 'Academic record not found' }); await audit(req.user, 'delete', req.params.kind, record._id, record.name); res.json({ message: 'Record deleted' }); } catch (e) { next(e); } });
+app.put('/api/admin/academic/:kind/:id', auth, roles('admin'), async (req, res, next) => { try { if (req.params.kind === 'allocation') { const previous = await AcademicRecord.findOne({ _id: req.params.id, kind: 'allocation' }).select('scrutinizerId'); const data = await validateAllocation(req.body, req.params.id); const record = await AcademicRecord.findOneAndUpdate({ _id: req.params.id, kind: 'allocation' }, { $set: { ...data, kind: 'allocation' } }, { returnDocument: 'after', runValidators: true }); if (!record) return res.status(404).json({ message: 'Academic record not found' }); if (previous?.scrutinizerId && String(previous.scrutinizerId) !== String(record.scrutinizerId || '')) { await revertScrutinizerToStaffIfUnassigned(previous.scrutinizerId); } await assignPendingMaterialsForScrutinizer(record, req.user.id); await audit(req.user, 'update', 'allocation', record._id, record.name); return res.json(await populateAllocation(AcademicRecord.findById(record._id))); } const record = await AcademicRecord.findOneAndUpdate({ _id: req.params.id, kind: 'allocation' === req.params.kind ? 'allocation' : req.params.kind }, req.body, { new: true, runValidators: true }); if (!record) return res.status(404).json({ message: 'Academic record not found' }); await audit(req.user, 'update', req.params.kind, record._id, record.name); res.json(record); } catch (e) { if (e.status) return res.status(e.status).json({ message: e.message }); next(e); } });
+app.delete('/api/admin/academic/:kind/:id', auth, roles('admin'), async (req, res, next) => { try { const record = await AcademicRecord.findOneAndDelete({ _id: req.params.id, kind: req.params.kind }); if (!record) return res.status(404).json({ message: 'Academic record not found' }); if (req.params.kind === 'allocation' && record.scrutinizerId) { await revertScrutinizerToStaffIfUnassigned(record.scrutinizerId); } await audit(req.user, 'delete', req.params.kind, record._id, record.name); res.json({ message: 'Record deleted' }); } catch (e) { next(e); } });
 const removeStoredFile = filePath => { const stored = path.basename(filePath || ''); if (stored) fs.promises.unlink(path.join(uploadDir, stored)).catch(() => { }); };
 app.post('/api/admin/syllabus', auth, roles('admin'), upload.single('file'), async (req, res, next) => {
   try {
@@ -403,10 +433,11 @@ app.put('/api/admin/syllabus/:id', auth, roles('admin'), upload.single('file'), 
 });
 app.delete('/api/admin/syllabus/:id', auth, roles('admin'), async (req, res, next) => { try { const record = await AcademicRecord.findOneAndDelete({ _id: req.params.id, kind: 'syllabus' }); if (!record) return res.status(404).json({ message: 'Syllabus not found' }); removeStoredFile(record.filePath); await audit(req.user, 'delete', 'syllabus', record._id, record.name); res.json({ message: 'Syllabus deleted' }); } catch (error) { next(error); } });
 app.get('/api/admin/syllabus/:id/file', auth, roles('admin'), async (req, res, next) => { try { const record = await AcademicRecord.findOne({ _id: req.params.id, kind: 'syllabus' }); if (!record || !record.filePath) return res.status(404).json({ message: 'Syllabus PDF not found' }); const stored = path.basename(record.filePath); res.download(path.join(uploadDir, stored), path.basename(record.fileName || stored), error => { if (error && !res.headersSent) next(error); }); } catch (error) { next(error); } });
-app.get('/api/notifications', auth, async (req, res, next) => { try { const notices = await Notification.find({ isActive: true, targetAudience: { $in: ['all', req.user.role] }, $or: [{ targetUser: { $exists: false } }, { targetUser: req.user.id }] }).sort({ createdAt: -1 }).limit(100); res.json(notices.map(n => ({ ...n.toObject(), isRead: (n.readBy || []).some(id => id.toString() === req.user.id) }))); } catch (error) { next(error); } });
+app.get('/api/notifications', auth, async (req, res, next) => { try { const notices = await Notification.find({ isActive: true, dismissedBy: { $ne: req.user.id }, targetAudience: { $in: ['all', req.user.role] }, $or: [{ targetUser: { $exists: false } }, { targetUser: req.user.id }] }).sort({ createdAt: -1 }).limit(100); res.json(notices.map(n => ({ ...n.toObject(), isRead: (n.readBy || []).some(id => id.toString() === req.user.id) }))); } catch (error) { next(error); } });
 app.patch('/api/notifications/:id/read', auth, async (req, res, next) => { try { await Notification.updateOne({ _id: req.params.id }, { $addToSet: { readBy: req.user.id } }); res.json({ ok: true }); } catch (error) { next(error); } });
 app.post('/api/notifications/read-all', auth, async (req, res, next) => { try { await Notification.updateMany({ isActive: true, targetAudience: { $in: ['all', req.user.role] }, $or: [{ targetUser: { $exists: false } }, { targetUser: req.user.id }] }, { $addToSet: { readBy: req.user.id } }); res.json({ ok: true }); } catch (error) { next(error); } });
-app.get('/api/admin/notifications', auth, roles('admin'), async (_req, res, next) => { try { res.json(await Notification.find().sort({ createdAt: -1 })); } catch (error) { next(error); } });
+app.post('/api/notifications/clear', auth, async (req, res, next) => { try { await Notification.updateMany({ isActive: true, targetAudience: { $in: ['all', req.user.role] }, $or: [{ targetUser: { $exists: false } }, { targetUser: req.user.id }] }, { $addToSet: { dismissedBy: req.user.id, readBy: req.user.id } }); res.json({ ok: true }); } catch (error) { next(error); } });
+app.get('/api/admin/notifications', auth, roles('admin'), async (_req, res, next) => { try { res.json(await Notification.find({ isActive: true }).sort({ createdAt: -1 })); } catch (error) { next(error); } });
 app.post('/api/admin/notifications', auth, roles('admin'), async (req, res, next) => { try { const { title, message, targetAudience, notificationType } = req.body; if (!title?.trim() || !message?.trim() || !['all', 'student', 'staff', 'scooter', 'admin', 'hod'].includes(targetAudience) || !['general', 'academic', 'approval', 'important'].includes(notificationType)) return res.status(400).json({ message: 'Enter a title, message, target audience, and notification type' }); const notice = await Notification.create({ title: title.trim(), message: message.trim(), targetAudience, notificationType, createdBy: req.user.id }); await audit(req.user, 'create', 'notification', notice._id, notice.title); res.status(201).json(notice); } catch (error) { next(error); } });
 app.put('/api/admin/notifications/:id', auth, roles('admin'), async (req, res, next) => { try { const notice = await Notification.findById(req.params.id); if (!notice) return res.status(404).json({ message: 'Notification not found' }); const { title, message, targetAudience, notificationType } = req.body; if (title !== undefined) notice.title = String(title).trim(); if (message !== undefined) notice.message = String(message).trim(); if (targetAudience !== undefined) notice.targetAudience = targetAudience; if (notificationType !== undefined) notice.notificationType = notificationType; if (!notice.title || !notice.message || !['all', 'student', 'staff', 'scooter', 'admin', 'hod'].includes(notice.targetAudience) || !['general', 'academic', 'approval', 'important'].includes(notice.notificationType)) return res.status(400).json({ message: 'Enter a title, message, target audience, and notification type' }); await notice.save(); await audit(req.user, 'update', 'notification', notice._id, notice.title); res.json(notice); } catch (error) { next(error); } });
 app.delete('/api/admin/notifications/:id', auth, roles('admin'), async (req, res, next) => { try { const notice = await Notification.findById(req.params.id); if (!notice) return res.status(404).json({ message: 'Notification not found' }); notice.isActive = false; await notice.save(); await audit(req.user, 'delete', 'notification', notice._id, notice.title); res.json({ message: 'Notification archived' }); } catch (error) { next(error); } });
@@ -417,6 +448,22 @@ app.get('/api/allocations/me', auth, roles('staff', 'scooter'), async (req, res,
       ? { $or: [{ facultyIds: req.user.id }, { facultyId: req.user.id }] }
       : { scrutinizerId: req.user.id };
     const allocations = await populateAllocation(AcademicRecord.find({ kind: 'allocation', ...filter }).sort({ academicYear: -1, semester: 1, department: 1, className: 1, subject: 1 }));
+    if (req.user.role === 'staff') {
+      const scrRecords = await AcademicRecord.find({ kind: 'allocation', scrutinizerId: { $exists: true, $ne: null } }).populate('scrutinizerId', 'name email');
+      const enriched = allocations.map(a => {
+        const obj = a.toObject ? a.toObject() : { ...a };
+        const normSubj = String(obj.subject || '').trim().toLowerCase();
+        const normYear = String(obj.academicYear || '').trim().toLowerCase();
+        const normSem = String(obj.semester || '').trim().toLowerCase();
+        const match = obj.scrutinizerId ? { scrutinizerId: obj.scrutinizerId } : scrRecords.find(s =>
+          String(s.subject || '').trim().toLowerCase() === normSubj &&
+          (!s.academicYear || !normYear || String(s.academicYear).trim().toLowerCase() === normYear) &&
+          (!s.semester || !normSem || String(s.semester).trim().toLowerCase() === normSem)
+        );
+        return { ...obj, scrutinizer: match?.scrutinizerId ? { name: match.scrutinizerId.name, email: match.scrutinizerId.email } : null };
+      });
+      return res.json(enriched);
+    }
     res.json(allocations);
   } catch (error) {
     next(error);

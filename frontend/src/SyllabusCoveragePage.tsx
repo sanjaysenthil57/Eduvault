@@ -125,7 +125,7 @@ export default function SyllabusCoveragePage({
       <div className="content-head">
         <div>
           <h2>Syllabus Coverage Tracking</h2>
-          <p>Monitor unit-by-unit syllabus topics alongside approved study materials.</p>
+          <p>Manually add syllabus topics and mark covered topics per unit.</p>
         </div>
       </div>
 

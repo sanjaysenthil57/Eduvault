@@ -8,6 +8,7 @@ type StaffMember = {
   name: string;
   photo?: string;
   subjects?: string[];
+  assignments?: { subject: string; className?: string }[];
 };
 
 type Resource = {
@@ -30,6 +31,7 @@ type Props = {
   token: string;
   items: Resource[];
   lastLogin: number;
+  mode?: 'student' | 'hod';
   onToast: (message: string) => void;
   onView: (item: Resource) => void;
   onDownload: (item: Resource) => void;
@@ -43,7 +45,7 @@ const photoSource = (photo: string) => {
 const initials = (name: string) =>
   name.split(/\s+/).filter(Boolean).slice(0, 2).map(part => part[0]).join('').toUpperCase();
 
-export default function StaffDirectory({ token, items, lastLogin, onToast, onView, onDownload }: Props) {
+export default function StaffDirectory({ token, items, lastLogin, mode = 'student', onToast, onView, onDownload }: Props) {
   const [staff, setStaff] = useState<StaffMember[]>([]);
   const [brokenPhotos, setBrokenPhotos] = useState<Record<string, boolean>>({});
   const [selectedSubject, setSelectedSubject] = useState<string | null>(null);
@@ -83,28 +85,55 @@ export default function StaffDirectory({ token, items, lastLogin, onToast, onVie
   }, 0);
 
   const subjectGroups = useMemo(() => {
-    const map = new Map<string, { subject: string; members: StaffMember[] }>();
+    const formatSec = (cls: string) => (cls && cls !== '*' ? (/^([ABC])$/i.test(cls) ? `Section ${cls.toUpperCase()}` : cls) : '');
+    const map = new Map<string, {
+      key: string;
+      subject: string;
+      entries: { member: StaffMember; className: string; sectionText: string }[];
+      members: StaffMember[];
+      sections: string[];
+    }>();
     for (const member of staff) {
-      const assigned = member.subjects && member.subjects.length > 0
-        ? member.subjects
-        : ['Department of Computer Applications'];
-      for (const subj of assigned) {
-        const key = subj.trim().toLowerCase();
-        if (!map.has(key)) map.set(key, { subject: subj.trim(), members: [] });
+      const allocs = (member.assignments || []).filter(a => a.subject && a.subject.trim());
+      const allocSubjectSet = new Set(allocs.map(a => a.subject.trim().toLowerCase()));
+      const publishedOnly = items
+        .filter(item => {
+          const uploaderId = typeof item.uploader === 'string' ? item.uploader : item.uploader?._id;
+          const subj = String(item.subject || '').trim();
+          return item.status === 'published' && String(uploaderId || '') === member._id && subj && !allocSubjectSet.has(subj.toLowerCase());
+        })
+        .map(item => ({ subject: String(item.subject).trim(), className: '' }));
+
+      for (const entry of [...allocs, ...publishedOnly]) {
+        const subj = entry.subject.trim();
+        const cls = String(entry.className || '').trim();
+        const key = subj.toLowerCase();
+        if (!map.has(key)) map.set(key, { key, subject: subj, entries: [], members: [], sections: [] });
         const group = map.get(key)!;
+        const sectionText = formatSec(cls);
         if (!group.members.some(m => m._id === member._id)) group.members.push(member);
+        if (sectionText && !group.sections.includes(sectionText)) group.sections.push(sectionText);
+        if (!group.entries.some(e => e.member._id === member._id && e.className.toLowerCase() === cls.toLowerCase())) {
+          group.entries.push({ member, className: cls, sectionText });
+        }
       }
     }
+    for (const group of map.values()) {
+      group.sections.sort();
+      group.entries.sort((a, b) => a.sectionText.localeCompare(b.sectionText) || a.member.name.localeCompare(b.member.name));
+    }
     return [...map.values()].sort((a, b) => a.subject.localeCompare(b.subject));
-  }, [staff]);
+  }, [staff, items]);
 
   if (selectedStaff) {
+    const activeGroup = subjectGroups.find(g => g.key === selectedSubject);
+    const activeSubjectName = activeGroup?.subject || selectedSubject;
     const uploads = items.filter(item => {
       const uploaderId = typeof item.uploader === 'string' ? item.uploader : item.uploader?._id;
       const matchesStaff = item.status === 'published' && String(uploaderId || '') === selectedStaff._id;
       if (!matchesStaff) return false;
-      if (selectedSubject && selectedSubject !== 'Department of Computer Applications') {
-        return String(item.subject || '').trim().toLowerCase() === selectedSubject.toLowerCase();
+      if (activeSubjectName && activeSubjectName !== 'Department of Computer Applications') {
+        return String(item.subject || '').trim().toLowerCase() === activeSubjectName.toLowerCase();
       }
       return true;
     });
@@ -113,10 +142,10 @@ export default function StaffDirectory({ token, items, lastLogin, onToast, onVie
       <div className="staff-directory-heading">
         <div>
           <button type="button" className="staff-back" onClick={() => setSelectedStaff(null)}>
-            <ArrowLeft size={15}/>Back to {selectedSubject || 'staff'}
+            <ArrowLeft size={17}/>Back to {activeSubjectName || 'staff'}
           </button>
           <h2>{selectedStaff.name}'s Uploads</h2>
-          <p>{selectedSubject ? `${selectedSubject} · Published documents shared by this staff member.` : 'Published documents shared by this staff member.'}</p>
+          <p>{activeSubjectName ? `${activeSubjectName} · Published documents shared by this staff member.` : 'Published documents shared by this staff member.'}</p>
         </div>
         <span>{uploads.length} Documents</span>
       </div>
@@ -144,25 +173,28 @@ export default function StaffDirectory({ token, items, lastLogin, onToast, onVie
   }
 
   if (selectedSubject) {
-    const activeGroup = subjectGroups.find(g => g.subject === selectedSubject);
-    const members = activeGroup?.members || [];
+    const isDeptView = mode === 'hod' && selectedSubject === 'Department of Computer Applications';
+    const activeGroup = subjectGroups.find(g => g.key === selectedSubject);
+    const entries = isDeptView
+      ? staff.map(member => ({ member, className: '', sectionText: '' }))
+      : (activeGroup?.entries || []);
 
     return <section className="staff-directory">
       <div className="staff-directory-heading">
         <div>
           <button type="button" className="staff-back" onClick={() => setSelectedSubject(null)}>
-            <ArrowLeft size={15}/>All subjects
+            <ArrowLeft size={17}/>{isDeptView ? 'Back to overview' : 'All subjects'}
           </button>
-          <h2>{selectedSubject}</h2>
-          <p>Department of Computer Applications · Subject Staff</p>
+          <h2>{isDeptView ? selectedSubject : (activeGroup?.subject || selectedSubject)}</h2>
+          <p>{isDeptView ? 'Total Department Staff' : 'Department of Computer Applications · Subject Staff'}</p>
         </div>
-        <span>{members.length} Staff</span>
+        <span>{entries.length} Staff</span>
       </div>
-      {members.length === 0
+      {entries.length === 0
         ? <p className="staff-empty">No staff assigned to this subject yet.</p>
         : <div className="staff-grid">
-          {members.map(member => {
-            const newest = latestUpload(member._id, selectedSubject);
+          {entries.map(({ member, className, sectionText }) => {
+            const newest = latestUpload(member._id, activeGroup?.subject || selectedSubject);
             const hasNewUpload = lastLogin > 0 && newest > lastLogin;
             const photo = member.photo?.trim();
             const showPhoto = photo && !brokenPhotos[member._id];
@@ -170,7 +202,7 @@ export default function StaffDirectory({ token, items, lastLogin, onToast, onVie
             return <button
               type="button"
               className="staff-card"
-              key={member._id}
+              key={`${member._id}-${className}`}
               aria-label={`View documents uploaded by ${member.name}`}
               onClick={() => setSelectedStaff(member)}
             >
@@ -186,10 +218,37 @@ export default function StaffDirectory({ token, items, lastLogin, onToast, onVie
                 {hasNewUpload && <span className="staff-upload-dot" title="New resource uploaded" aria-label="New resource uploaded"/>}
               </div>
               <h3>{member.name}</h3>
-              <p>Department of Computer Applications</p>
+              <p>{isDeptView ? 'Department of Computer Applications' : (activeGroup?.subject || selectedSubject)}</p>
+              {sectionText && <span className="staff-section-badge">{sectionText}</span>}
             </button>;
           })}
         </div>}
+    </section>;
+  }
+
+  if (mode === 'hod') {
+    return <section className="staff-directory">
+      <div className="staff-directory-heading">
+        <div>
+          <h2>Department Faculty</h2>
+          <p>View total staff in the Department of Computer Applications.</p>
+        </div>
+        <span>{staff.length} Staff</span>
+      </div>
+      <div className="staff-grid">
+        <button
+          type="button"
+          className="staff-card"
+          aria-label="Open Department of Computer Applications staff"
+          onClick={() => setSelectedSubject('Department of Computer Applications')}
+        >
+          <div className="staff-photo-wrap">
+            <div className="staff-photo-fallback" aria-hidden="true"><BookOpen size={34}/></div>
+          </div>
+          <h3>Department of Computer Applications</h3>
+          <p>{staff.length} Staff · Department Directory</p>
+        </button>
+      </div>
     </section>;
   }
 
@@ -210,16 +269,16 @@ export default function StaffDirectory({ token, items, lastLogin, onToast, onVie
           return <button
             type="button"
             className="staff-card"
-            key={group.subject}
+            key={group.key}
             aria-label={`Open ${group.subject} staff`}
-            onClick={() => setSelectedSubject(group.subject)}
+            onClick={() => setSelectedSubject(group.key)}
           >
             <div className="staff-photo-wrap">
               <div className="staff-photo-fallback" aria-hidden="true"><BookOpen size={34}/></div>
               {hasNewUpload && <span className="staff-upload-dot" title="New resource uploaded" aria-label="New resource uploaded"/>}
             </div>
             <h3>{group.subject}</h3>
-            <p>{group.members.length} Staff · Subject Resources</p>
+            <p>{group.members.length} Staff{group.sections.length ? ` · ${group.sections.join(', ')}` : ' · Subject Resources'}</p>
           </button>;
         })}
       </div>}

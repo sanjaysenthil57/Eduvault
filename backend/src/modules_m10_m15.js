@@ -540,10 +540,34 @@ export function registerExpandedModules({
   // =========================================================
   // M11 – Quiz and Question Generation
   // =========================================================
+  const getStaffAssignments = async (userId) => {
+    const rows = await AcademicRecord.find({
+      kind: 'allocation',
+      $or: [{ facultyIds: userId }, { facultyId: userId }]
+    }).select('subject semester academicYear');
+    return rows;
+  };
+  const matchesSubjectAssignment = (assignments, subject, semester) => {
+    const normSubj = String(subject || '').trim().toLowerCase();
+    const normSem = String(semester || '').trim();
+    return assignments.some(a =>
+      String(a.subject || '').trim().toLowerCase() === normSubj &&
+      (!a.semester || !normSem || String(a.semester).trim() === normSem)
+    );
+  };
+
   app.get('/api/quizzes', auth, async (req, res, next) => {
     try {
       const filter = req.user.role === 'student' ? { status: 'published' } : {};
-      const quizzes = await Quiz.find(filter).populate('createdBy', 'name').sort({ createdAt: -1 });
+      let quizzes = await Quiz.find(filter).populate('createdBy', 'name').sort({ createdAt: -1 });
+      if (req.user.role === 'staff') {
+        const staffAssignments = await getStaffAssignments(req.user.id);
+        const assignedSet = new Set(staffAssignments.map(a => String(a.subject || '').trim().toLowerCase()).filter(Boolean));
+        quizzes = quizzes.filter(q => {
+          const subj = String(q.subject || '').trim().toLowerCase();
+          return assignedSet.has(subj);
+        });
+      }
       const attempts = await QuizAttempt.find(
         req.user.role === 'student' ? { studentId: req.user.id } : { quizId: { $in: quizzes.map(q => q._id) } }
       ).sort({ submittedAt: -1 });
@@ -735,11 +759,34 @@ export function registerExpandedModules({
         ? { status: 'published', category: { $ne: 'marks' } }
         : { category: { $ne: 'marks' } };
 
-      const [topics, materials, allocations] = await Promise.all([
+      let roleAssignments = null;
+      if (req.user.role === 'scooter') {
+        const rows = await AcademicRecord.find({ kind: 'allocation', scrutinizerId: req.user.id }).select('subject semester academicYear');
+        if (rows.length) {
+          roleAssignments = rows;
+        } else if (req.user.subject) {
+          roleAssignments = [{ subject: req.user.subject }];
+        } else {
+          return res.json({ subjects: [], topics: [] });
+        }
+      } else if (req.user.role === 'staff') {
+        const rows = await getStaffAssignments(req.user.id);
+        if (!rows.length) return res.json({ subjects: [], topics: [] });
+        roleAssignments = rows;
+      }
+      const matchesRole = (subject, semester) => {
+        if (!roleAssignments) return true;
+        return matchesSubjectAssignment(roleAssignments, subject, semester);
+      };
+
+      const [topicsRaw, materialsRaw, allocationsRaw] = await Promise.all([
         SyllabusTopic.find(topicFilter).sort({ subject: 1, semester: 1, unit: 1, createdAt: 1 }),
         Material.find(matFilter).select('title subject semester unit status'),
         AcademicRecord.find({ kind: 'allocation' }).select('subject semester academicYear')
       ]);
+      const topics = topicsRaw.filter(t => matchesRole(t.subject, t.semester));
+      const materials = materialsRaw.filter(m => matchesRole(m.subject, m.semester));
+      const allocations = allocationsRaw.filter(a => matchesRole(a.subject, a.semester));
 
       const groupMap = new Map();
       const ensureGroup = (subject, semester, academicYear = '') => {
@@ -785,7 +832,7 @@ export function registerExpandedModules({
               unit: u.unit,
               totalTopics,
               completedTopics,
-              coveragePercent: totalTopics ? Math.round((completedTopics / totalTopics) * 100) : (publishedMaterials > 0 ? 100 : 0),
+              coveragePercent: totalTopics ? Math.round((completedTopics / totalTopics) * 100) : 0,
               publishedMaterials,
               totalMaterials: u.materials.length,
               topics: u.topics
@@ -794,14 +841,13 @@ export function registerExpandedModules({
 
         const totalTopics = g.topics.length;
         const completedTopics = g.topics.filter(t => t.completed).length;
-        const coveredUnits = units.filter(u => u.completedTopics > 0 || u.publishedMaterials > 0).length;
         return {
           subject: g.subject,
           semester: g.semester,
           academicYear: g.academicYear,
           totalTopics,
           completedTopics,
-          coveragePercent: totalTopics ? Math.round((completedTopics / totalTopics) * 100) : (units.length ? Math.round((coveredUnits / units.length) * 100) : 0),
+          coveragePercent: totalTopics ? Math.round((completedTopics / totalTopics) * 100) : 0,
           units
         };
       });
@@ -922,13 +968,23 @@ export function registerExpandedModules({
     } catch (e) { next(e); }
   });
 
-  app.get('/api/analytics/overview', auth, roles('staff', 'hod', 'admin'), async (_req, res, next) => {
+  app.get('/api/analytics/overview', auth, roles('staff', 'hod', 'admin'), async (req, res, next) => {
     try {
-      const [events, attempts, feedbacks] = await Promise.all([
+      const [eventsRaw, attemptsRaw, feedbacksRaw] = await Promise.all([
         LearningEvent.find().populate('materialId', 'title subject').sort({ createdAt: -1 }).limit(500),
-        QuizAttempt.find(),
-        Feedback.find()
+        QuizAttempt.find().populate('quizId', 'subject'),
+        Feedback.find().populate('materialId', 'subject')
       ]);
+      let events = eventsRaw;
+      let attempts = attemptsRaw;
+      let feedbacks = feedbacksRaw;
+      if (req.user.role === 'staff') {
+        const staffAssignments = await getStaffAssignments(req.user.id);
+        const assignedSet = new Set(staffAssignments.map(a => String(a.subject || '').trim().toLowerCase()).filter(Boolean));
+        events = eventsRaw.filter(e => assignedSet.has(String(e.subject || e.materialId?.subject || '').trim().toLowerCase()));
+        attempts = attemptsRaw.filter(a => assignedSet.has(String(a.quizId?.subject || '').trim().toLowerCase()));
+        feedbacks = feedbacksRaw.filter(f => assignedSet.has(String(f.materialId?.subject || '').trim().toLowerCase()));
+      }
 
       const totalViews = events.filter(e => e.eventType === 'view').length;
       const totalDownloads = events.filter(e => e.eventType === 'download').length;
